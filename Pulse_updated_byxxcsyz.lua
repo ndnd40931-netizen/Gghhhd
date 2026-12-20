@@ -65282,6 +65282,31 @@ local function createNativeLibrary()
                 end
                 return nil, nil
             end
+            -- Auto Load Config: выбранный конфиг запоминается и применяется при запуске скрипта
+            local alPath, al = "PulseHubRecovered/autoload.json", { on = true, name = nil }
+            pcall(function()
+                if type(isfile) == "function" and isfile(alPath) then
+                    local d = game:GetService("HttpService"):JSONDecode(readfile(alPath))
+                    if type(d) == "table" then
+                        al.on = d.on ~= false
+                        al.name = type(d.name) == "string" and d.name or nil
+                    end
+                end
+            end)
+            local function saveAL()
+                pcall(function()
+                    if type(writefile) == "function" then
+                        if type(makefolder) == "function" then
+                            pcall(makefolder, "PulseHubRecovered")
+                        end
+                        al.name = default
+                        writefile(alPath, game:GetService("HttpService"):JSONEncode({ on = al.on, name = default }))
+                    end
+                end)
+            end
+            if al.name and callback5(al.name) then
+                default = al.name
+            end
             uiPage:Header("My configs", "Left")
             local dropdownResult
             pcall(function()
@@ -65293,9 +65318,18 @@ local function createNativeLibrary()
                     Placeholder = localization.tr("No configs yet"),
                     Callback = function(argument)
                         default = argument
+                        saveAL()
                     end,
                 })
                 localization.bind(dropdownResult.Title, "Config")
+                uiPage:LastSection():Toggle({
+                    Text = "Auto Load Selected Config",
+                    Default = al.on,
+                    Callback = function(v)
+                        al.on = v == true
+                        saveAL()
+                    end,
+                })
             end)
             local function isActive3()
                 if dropdownResult then
@@ -65303,7 +65337,51 @@ local function createNativeLibrary()
                     value:SetOptions(isActive2())
                     dropdownResult:SetSilent(default)
                 end
+                saveAL()
             end
+            task.spawn(function()
+                if not al.on then
+                    return
+                end
+                local item = al.name and callback5(al.name)
+                if not item or not item.data then
+                    return
+                end
+                -- ждём, пока создадутся все вкладки
+                local last, stable = -1, 0
+                for _ = 1, 160 do
+                    task.wait(0.25)
+                    local n = #mainWindow.TabList
+                    if n == last and n > 3 then
+                        stable = stable + 1
+                    else
+                        stable, last = 0, n
+                    end
+                    if stable >= 8 then
+                        break
+                    end
+                end
+                local original = mainWindow.Current
+                local function walk()
+                    for _, tab in ipairs(mainWindow.TabList) do
+                        pcall(function()
+                            mainWindow:SelectTab(tab)
+                        end)
+                        task.wait(0.2)
+                    end
+                end
+                walk() -- 1) пройти все вкладки: контролы создаются и регистрируют setters
+                pcall(argument2.applyData, item.data) -- 2) применить выбранный конфиг, функции включаются
+                task.wait(0.3)
+                walk() -- 3) ещё раз: догрузить контролы, созданные лениво
+                pcall(argument2.applyData, item.data)
+                if original then
+                    pcall(function()
+                        mainWindow:SelectTab(original)
+                    end)
+                end
+                pcall(callback2, "Config auto-loaded", tostring(item.name), "success")
+            end)
             argument2.localApi = {
                 list = function()
                     return value2
@@ -77940,6 +78018,11 @@ local function createNativeLibrary()
             if settings2.bombjump == nil then
                 settings2.bombjump = false
             end
+            for _, k in ipairs({ "grabgun", "wallphase", "sit" }) do
+                if settings2[k] == nil then
+                    settings2[k] = false
+                end
+            end
             local requireResult
             pcall(function()
                 requireResult = require(replicatedStorage.Modules.CurrentRoundClient)
@@ -78144,7 +78227,7 @@ local function createNativeLibrary()
                 return value3, value2
             end
             local entries4, entries5 =
-                { fly = true, bhop = true, killall = true, invis = true, noclip = true, speed = true, sglitch = true }, {}
+                { fly = true, bhop = true, killall = true, invis = true, noclip = true, speed = true, sglitch = true, wallphase = true, sit = true }, {}
             local function isActive4()
                 settings.uis = settings.uis or {}
                 if type(settings.uis.lock) ~= "table" then
@@ -78476,6 +78559,174 @@ local function createNativeLibrary()
                 local pulseGetSGlitch, pulseSetSGlitch = getgenv().__pulseGetSGlitch, getgenv().__pulseSetSGlitch
                 if pulseSetSGlitch then
                     pcall(pulseSetSGlitch, not (pulseGetSGlitch and pulseGetSGlitch()))
+                end
+            end)
+            -- ===== Grab Gun (логика Capybara: касания, затем прыжок на пистолет) + эмоции Sit / Wall Phase =====
+            do
+                local runSvc = game:GetService("RunService")
+                local grabBusy = false
+                local function myRoot()
+                    local c = localPlayer.Character
+                    return c and c:FindFirstChild("HumanoidRootPart")
+                end
+                local function hasGun()
+                    local c = localPlayer.Character
+                    local bp = localPlayer:FindFirstChildOfClass("Backpack")
+                    return (c and c:FindFirstChild("Gun")) or (bp and bp:FindFirstChild("Gun"))
+                end
+                local function findGun()
+                    for _, o in ipairs(workspace:GetDescendants()) do
+                        if o.Name == "GunDrop" and o:IsA("BasePart") then
+                            return o, o
+                        end
+                    end
+                    for _, o in ipairs(workspace:GetChildren()) do
+                        if o:IsA("Tool") and (o.Name == "Gun" or o:FindFirstChild("Shoot"))
+                            and not players:GetPlayerFromCharacter(o.Parent) then
+                            local part = o:FindFirstChild("Handle") or o:FindFirstChildWhichIsA("BasePart")
+                            if part then
+                                return o, part
+                            end
+                        end
+                    end
+                    return nil, nil
+                end
+                local function touch(object, part, full)
+                    local own = myRoot()
+                    if not own or not part or not part.Parent or typeof(firetouchinterest) ~= "function" then
+                        return false
+                    end
+                    local function fire(a, b)
+                        firetouchinterest(a, b, 0)
+                        firetouchinterest(a, b, 1)
+                    end
+                    pcall(fire, own, part)
+                    if full then
+                        for _, c in ipairs(localPlayer.Character:GetChildren()) do
+                            if c:IsA("BasePart") and c ~= own then
+                                pcall(fire, c, part)
+                            end
+                        end
+                        if object and object ~= part then
+                            for _, c in ipairs(object:GetDescendants()) do
+                                if c:IsA("BasePart") and c ~= part then
+                                    pcall(fire, own, c)
+                                end
+                            end
+                        end
+                    end
+                    return true
+                end
+                getgenv().__pulseGrabGun = function()
+                    if grabBusy or hasGun() then
+                        return false
+                    end
+                    local c = localPlayer.Character
+                    local hum = c and c:FindFirstChildOfClass("Humanoid")
+                    if not hum or hum.Health <= 0 or c:FindFirstChild("Knife") then
+                        return false
+                    end
+                    local bp = localPlayer:FindFirstChildOfClass("Backpack")
+                    if bp and bp:FindFirstChild("Knife") then
+                        return false
+                    end
+                    local object, part = findGun()
+                    if not part then
+                        return false
+                    end
+                    grabBusy = true
+                    task.spawn(function()
+                        pcall(function()
+                            local started, full = os.clock(), 0
+                            while os.clock() - started < 0.6 and not hasGun() do
+                                local o2, p2 = findGun()
+                                if not p2 then
+                                    break
+                                end
+                                local f = os.clock() - full > 0.12
+                                if f then
+                                    full = os.clock()
+                                end
+                                touch(o2, p2, f)
+                                runSvc.Heartbeat:Wait()
+                            end
+                            if not hasGun() then
+                                local _, p2 = findGun()
+                                local own = myRoot()
+                                if p2 and p2.Parent and own then
+                                    local save = own.CFrame
+                                    local t0 = os.clock()
+                                    while os.clock() - t0 < 1.0 and p2.Parent and not hasGun() do
+                                        own.CFrame = CFrame.new(p2.Position + Vector3.new(0, 2, 0))
+                                        own.AssemblyLinearVelocity = Vector3.zero
+                                        touch(object, p2, true)
+                                        runSvc.Heartbeat:Wait()
+                                    end
+                                    own.CFrame = save
+                                    own.AssemblyLinearVelocity = Vector3.zero
+                                end
+                            end
+                        end)
+                        grabBusy = false
+                    end)
+                    return true
+                end
+                local EMOTES = { sit = 104314026629306, wallphase = 79017619155911 }
+                local tracks = {}
+                getgenv().__pulseEmoteOn = function(key)
+                    local t = tracks[key]
+                    return t ~= nil and t.IsPlaying
+                end
+                getgenv().__pulseToggleEmote = function(key)
+                    local old = tracks[key]
+                    if old then
+                        pcall(function()
+                            old:Stop()
+                        end)
+                        tracks[key] = nil
+                        return
+                    end
+                    local c = localPlayer.Character
+                    local hum = c and c:FindFirstChildOfClass("Humanoid")
+                    if not hum then
+                        return
+                    end
+                    for k, t in pairs(tracks) do
+                        pcall(function()
+                            t:Stop()
+                        end)
+                        tracks[k] = nil
+                    end
+                    local ok, track = pcall(function()
+                        return hum:PlayEmoteAndGetAnimTrackById(EMOTES[key])
+                    end)
+                    if ok and typeof(track) == "Instance" and track:IsA("AnimationTrack") then
+                        track.Looped = true
+                        track.Priority = Enum.AnimationPriority.Action
+                        tracks[key] = track
+                    end
+                end
+            end
+            callback7, uiStroke = uiPadding()
+            local btn13 = textLabel("grabgun", "Grab Gun", callback7, uiStroke, function(pulseGrab)
+                callback3(pulseGrab)
+                local f = getgenv().__pulseGrabGun
+                if f then
+                    pcall(f)
+                end
+            end)
+            uiStroke, callback7 = uiPadding()
+            local btn14 = textLabel("wallphase", "Wall Phase: OFF", uiStroke, callback7, function()
+                local f = getgenv().__pulseToggleEmote
+                if f then
+                    pcall(f, "wallphase")
+                end
+            end)
+            callback7, uiStroke = uiPadding()
+            local btn15 = textLabel("sit", "Sit: OFF", callback7, uiStroke, function()
+                local f = getgenv().__pulseToggleEmote
+                if f then
+                    pcall(f, "sit")
                 end
             end)
             local function callback2(calculatedValue)
@@ -79234,6 +79485,9 @@ local function createNativeLibrary()
                     { key = "noclip", btn = btn10, info = { name = "No Clip", short = "NOCLIP", icon = "ghost", toggle = true } },
                     { key = "speed", btn = btn11, info = { name = "Speed", short = "SPEED", icon = "gauge", toggle = true } },
                     { key = "sglitch", btn = btn12, info = { name = "Speed Glitch", short = "GLITCH", icon = "wind", toggle = true } },
+                    { key = "grabgun", btn = btn13, info = { name = "Grab Gun", short = "GRAB GUN", icon = "hand-grabbing" } },
+                    { key = "wallphase", btn = btn14, info = { name = "Wall Phase", short = "PHASE", icon = "ghost", toggle = true } },
+                    { key = "sit", btn = btn15, info = { name = "Sit", short = "SIT", icon = "armchair", toggle = true } },
                 },
                 {
                     shot = { 0, -1 },
@@ -79248,6 +79502,9 @@ local function createNativeLibrary()
                     noclip = { 1, 1 },
                     speed = { 2, 0 },
                     sglitch = { 2, 1 },
+                    grabgun = { 0, 2 },
+                    wallphase = { 1, 2 },
+                    sit = { 2, 2 },
                 }
             local function isActive5()
                 local value3, value4 = isActive()
@@ -79377,6 +79634,9 @@ local function createNativeLibrary()
                 { key = "noclip", btn = btn10 },
                 { key = "speed", btn = btn11 },
                 { key = "sglitch", btn = btn12 },
+                { key = "grabgun", btn = btn13 },
+                { key = "wallphase", btn = btn14 },
+                { key = "sit", btn = btn15 },
             }
             local function pulseSyncUIS()
                 for unused, item in ipairs(entries4) do
@@ -79483,6 +79743,9 @@ local function createNativeLibrary()
                             [btn10] = { on = pulseGetNoclip and pulseGetNoclip() and true or false },
                             [btn11] = { on = pulseGetSpeed and pulseGetSpeed() and true or false },
                             [btn12] = { on = pulseGetSGlitch and pulseGetSGlitch() and true or false },
+                            [btn13] = {},
+                            [btn14] = { on = getgenv().__pulseEmoteOn and getgenv().__pulseEmoteOn("wallphase") or false },
+                            [btn15] = { on = getgenv().__pulseEmoteOn and getgenv().__pulseEmoteOn("sit") or false },
                         }
                         for key, item in pairs(rawgetResult) do
                             entries6[key] = item
@@ -79582,6 +79845,9 @@ local function createNativeLibrary()
                     { k = "noclip", t = "No Clip Button" },
                     { k = "speed", t = "Speed Button" },
                     { k = "sglitch", t = "Speed Glitch Button" },
+                    { k = "grabgun", t = "Grab Gun Button" },
+                    { k = "wallphase", t = "Wall Phase Button" },
+                    { k = "sit", t = "Sit Button" },
                 },
                 ipairs
             for unused, item in callback7(uiPadding) do
@@ -79594,6 +79860,16 @@ local function createNativeLibrary()
                             pulseSyncUIS()
                         end,
                     }, function()
+                        uiPage:Toggle({
+                            Text = item.t .. " Lock",
+                            Default = (type(settings.uis.lock) == "table" and settings.uis.lock[item.k]) and true or false,
+                            Callback = function(argument)
+                                settings.uis = settings.uis or {}
+                                settings.uis.lock = type(settings.uis.lock) == "table" and settings.uis.lock or {}
+                                settings.uis.lock[item.k] = argument and true or nil
+                                pcall(callback5, item.k)
+                            end,
+                        })
                         uiPage:Slider({
                             Text = item.t .. " Size",
                             Min = 50,
@@ -79618,7 +79894,7 @@ local function createNativeLibrary()
             uiPage:Header("Lock")
             local toggleResult = uiPage:Toggle({
                 Text = "Double Tap Lock",
-                Default = settings.uis.dtap == true,
+                Default = settings.uis.dtap ~= false,
                 Callback = function(argument)
                     settings.uis = settings.uis or {}
                     settings.uis.dtap = argument and true or false
@@ -79627,6 +79903,9 @@ local function createNativeLibrary()
             pcall(function()
                 settings.uis.dtap = toggleResult.Get() and true or false
             end)
+            if settings.uis.dtap == nil then
+                settings.uis.dtap = true
+            end
             uiPage:Button({
                 Text = "Unlock All Buttons",
                 Callback = function()
@@ -162091,7 +162370,7 @@ return function(M, page, cfg, env, connect, input, create, cleanup, notify)
             return
         end
         if pickupKey and event.KeyCode == pickupKey then
-            callOriginal("__pulsePickUpGun")
+            callOriginal("__pulseGrabGun")
         end
         if shotKey and event.KeyCode == shotKey then
             callOriginal("__pulseShotMurder")
