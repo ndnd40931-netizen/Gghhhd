@@ -78366,12 +78366,6 @@ end
                         return false
                     end
                     running = true
-                    local homeCF
-                    pcall(function()
-                        local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
-                        homeCF = myRoot and myRoot.CFrame
-                    end)
-                    local startChar = localPlayer.Character
                     getgenv().__pulseManualFling = true
                     task.spawn(function()
                         for _, pl in ipairs(list) do
@@ -78384,41 +78378,6 @@ end
                             end
                         end
                         CF.target = nil
-                        -- вернуться туда, где стоял, и стоять там несколько секунд
-                        if homeCF then
-                            pcall(function()
-                                local stableSince, lastTp = nil, 0
-                                local deadline = os.clock() + 20
-                                while os.clock() < deadline do
-                                    task.wait(0.05)
-                                    local char = localPlayer.Character
-                                    if char ~= startChar then
-                                        break
-                                    end
-                                    local root = char and char:FindFirstChild("HumanoidRootPart")
-                                    local hum = char and char:FindFirstChildOfClass("Humanoid")
-                                    if not root or not hum or hum.Health <= 0 then
-                                        break
-                                    end
-                                    local away = (root.Position - homeCF.Position).Magnitude
-                                    local speed = root.AssemblyLinearVelocity.Magnitude
-                                    if away > 4 or speed > 40 then
-                                        stableSince = nil
-                                        if os.clock() - lastTp > 0.1 then
-                                            lastTp = os.clock()
-                                            root.AssemblyLinearVelocity = Vector3.zero
-                                            root.AssemblyAngularVelocity = Vector3.zero
-                                            root.CFrame = homeCF
-                                        end
-                                    else
-                                        stableSince = stableSince or os.clock()
-                                        if os.clock() - stableSince >= 3 then
-                                            break
-                                        end
-                                    end
-                                end
-                            end)
-                        end
                         getgenv().__pulseManualFling = false
                         running = false
                         if onDone then
@@ -78961,27 +78920,10 @@ end
                 local tracks = {}
                 getgenv().__pulseEmoteOn = function(key)
                     local t = tracks[key]
-                    if t ~= nil then
-                        return t.IsPlaying
-                    end
-                    if key == "sit" then
-                        local c0 = localPlayer.Character
-                        local h0 = c0 and c0:FindFirstChildOfClass("Humanoid")
-                        return h0 ~= nil and h0.Sit
-                    end
-                    return false
+                    return t ~= nil and t.IsPlaying
                 end
                 getgenv().__pulseToggleEmote = function(key)
                     local old = tracks[key]
-                    if not old and key == "sit" then
-                        local c0 = localPlayer.Character
-                        local h0 = c0 and c0:FindFirstChildOfClass("Humanoid")
-                        if h0 and h0.Sit then
-                            h0.Sit = false
-                            h0.Jump = true
-                            return
-                        end
-                    end
                     if old then
                         pcall(function()
                             old:Stop()
@@ -79007,9 +78949,36 @@ end
                         track.Looped = true
                         track.Priority = Enum.AnimationPriority.Action
                         tracks[key] = track
-                    elseif key == "sit" then
-                        -- эмоция недоступна: обычное сидение Humanoid
-                        hum.Sit = true
+                    else
+                        -- эмоция не проигралась напрямую: грузим Animation из ассета эмоции и играем как анимацию
+                        local animation
+                        pcall(function()
+                            local model = game:GetService("InsertService"):LoadAsset(EMOTES[key])
+                            animation = model:FindFirstChildWhichIsA("Animation", true)
+                        end)
+                        if not animation then
+                            pcall(function()
+                                local objs = game:GetObjects("rbxassetid://" .. EMOTES[key])
+                                for _, o in ipairs(objs) do
+                                    animation = o:IsA("Animation") and o or o:FindFirstChildWhichIsA("Animation", true)
+                                    if animation then
+                                        break
+                                    end
+                                end
+                            end)
+                        end
+                        if animation then
+                            local animator = hum:FindFirstChildOfClass("Animator") or hum
+                            local ok2, t2 = pcall(function()
+                                return animator:LoadAnimation(animation)
+                            end)
+                            if ok2 and t2 then
+                                t2.Looped = true
+                                t2.Priority = Enum.AnimationPriority.Action
+                                t2:Play()
+                                tracks[key] = t2
+                            end
+                        end
                     end
                 end
             end
@@ -106386,7 +106355,19 @@ end
                 now2, success2 = text == "down" or text == "falling" or text == "gone", text
                 return now2, success2
             end
-            getgenv().__pulseFlingDown = pulseFlingDown
+            getgenv().__pulseFlingDown = function(char, dur, opts)
+                local C = rawget(getgenv(), "__pulseCapyFling")
+                if not (C and C.down) then
+                    return pulseFlingDown(char, dur, opts)
+                end
+                getgenv().__pulseManualFling = true
+                local ok, a, b = pcall(C.down, char, dur)
+                getgenv().__pulseManualFling = false
+                if not ok then
+                    return false, tostring(a)
+                end
+                return a, b
+            end
             callback(function()
                 pcall(function()
                     getgenv().__pulseFlingDown = nil
@@ -106394,7 +106375,15 @@ end
             end)
             local pulseFlingPlayer
             local function handleAction()
-                getgenv().__pulseFlingPlayer = pulseFlingPlayer
+                getgenv().__pulseFlingPlayer = function(player)
+                    local C = rawget(getgenv(), "__pulseCapyFling")
+                    if not (C and C.persist) then
+                        return pulseFlingPlayer(player)
+                    end
+                    getgenv().__pulseManualFling = true
+                    pcall(C.persist, player, 10)
+                    getgenv().__pulseManualFling = false
+                end
             end
             task.defer(function()
                 pcall(handleAction)
@@ -106581,9 +106570,41 @@ end
                 end
                 return text == "gone" or text == "dead" or text == "down", text
             end
-            getgenv().__pulseFlingPersist = pulseFlingPersist
+            getgenv().__pulseFlingPersist = function(player, opts)
+                local C = rawget(getgenv(), "__pulseCapyFling")
+                if not (C and C.persist) then
+                    return pulseFlingPersist(player, opts)
+                end
+                local stopFn = type(opts) == "table" and opts.stop or nil
+                local limit = type(opts) == "table" and tonumber(opts.time) or nil
+                local alive = true
+                if stopFn then
+                    task.spawn(function()
+                        while alive do
+                            task.wait(0.1)
+                            local okStop, stopNow = pcall(stopFn)
+                            if okStop and stopNow then
+                                C.cancel()
+                                break
+                            end
+                        end
+                    end)
+                end
+                getgenv().__pulseManualFling = true
+                local ok, a, b = pcall(C.persist, player, limit)
+                getgenv().__pulseManualFling = false
+                alive = false
+                if not ok then
+                    return false, tostring(a)
+                end
+                return a, b
+            end
             getgenv().__pulseFlingCancel = function()
                 entries2.tok = entries2.tok + 1
+                local C = rawget(getgenv(), "__pulseCapyFling")
+                if C and C.cancel then
+                    C.cancel()
+                end
             end
             callback(function()
                 entries2.tok = entries2.tok + 1
