@@ -78045,118 +78045,404 @@ local function createNativeLibrary()
                 pcall(rawgetResult, argument3, argument4 or 0.8)
             end
             getgenv().__pulseFlingChar = pulseFlingChar
-            local enabled, enabled2, value = false, false
-            local function callback2(argument3)
-                if enabled then
-                    enabled2 = true
-                    local rawgetResult = rawget(getgenv(), "__pulseFlingCancel")
-                    if type(rawgetResult) == "function" then
-                        pcall(rawgetResult)
-                    end
-                    return
+            -- ===== Fling: логика Capybara (down / persist), возврат на место после флинга =====
+            local CF = { busy = false, token = 0, target = nil, DOWNV = 120000, SPIN = 60000, MAXSPD = 20, TIME = 10, DUR = 0.8, mem = {} }
+            do
+                local runSvc = game:GetService("RunService")
+                local players = game:GetService("Players")
+                local localPlayer = players.LocalPlayer
+                local replicatedStorage = game:GetService("ReplicatedStorage")
+function CF.roles()
+    local t = CF.rolesT or 0
+    if os.clock() - t < 0.4 and CF.rolesData then return CF.rolesData end
+    CF.rolesT = os.clock()
+    -- тот же ремоут, что использует рабочий ESP (GetCurrentPlayerData), запасной - GetPlayerData
+    for _, name in ipairs({'GetCurrentPlayerData', 'GetPlayerData'}) do
+        local f = CF['rf_' .. name]
+        if not f or not f.Parent then
+            f = replicatedStorage:FindFirstChild(name, true)
+            CF['rf_' .. name] = f
+        end
+        if f and f:IsA('RemoteFunction') then
+            local ok, d = pcall(function() return f:InvokeServer() end)
+            if ok and type(d) == 'table' and next(d) ~= nil then
+                CF.rolesData = d
+                return d
+            end
+        end
+    end
+    return CF.rolesData
+end
+
+-- 'Murderer' | 'Sheriff' | nil   (Hero считается шерифом; запасной вариант - предметы в рюкзаке)
+function CF.roleOf(pl)
+    local ch = pl.Character
+    local bp = pl:FindFirstChildOfClass('Backpack')
+    local hasGun = (ch and ch:FindFirstChild('Gun')) or (bp and bp:FindFirstChild('Gun'))
+    local hasKnife = (ch and ch:FindFirstChild('Knife')) or (bp and bp:FindFirstChild('Knife'))
+    local d = CF.roles()
+    local pd = d and d[pl.Name]
+    if pd then
+        if pd.Dead == true or pd.Killed == true then return nil end
+        local r = tostring(pd.Role or pd.role or ''):lower()
+        if r:find('murd') then return 'Murderer' end
+        if r:find('sheriff') or r:find('hero') then return 'Sheriff' end
+        if r:find('innocent') and hasGun then return 'Sheriff' end
+        if r ~= '' and not hasGun and not hasKnife then return nil end
+    end
+    if hasKnife then return 'Murderer' end
+    if hasGun then return 'Sheriff' end
+    return nil
+end
+
+function CF.down(target, duration)
+    local F = CF
+    if F.busy then return false, 'busy' end
+    if not target or not target.Parent then return false, 'no-target' end
+    local tHum = target:FindFirstChildOfClass('Humanoid')
+    local tRoot = target:FindFirstChild('HumanoidRootPart') or target:FindFirstChild('Head')
+    if not tHum or not tRoot or tHum.Health <= 0 then return false, 'dead' end
+    local character = localPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+    local root = character and character:FindFirstChild('HumanoidRootPart')
+    if not humanoid or not root or humanoid.Health <= 0 then return false, 'me' end
+
+    F.busy = true
+    duration = tonumber(duration) or F.DUR
+    local home = root.CFrame
+    local camera = workspace.CurrentCamera
+    local subject = camera and camera.CameraSubject
+    local seated, platform = true, false
+    pcall(function() seated = humanoid:GetStateEnabled(Enum.HumanoidStateType.Seated) end)
+    pcall(function() platform = humanoid.PlatformStand end)
+    local fpdh = workspace.FallenPartsDestroyHeight
+    pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
+    pcall(function() humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+    pcall(function() if camera then camera.CameraSubject = tHum end end)
+
+    local parts = {}
+    pcall(function()
+        for _, p in ipairs(target:GetDescendants()) do
+            if p:IsA('BasePart') then parts[#parts + 1] = {p, p.CanCollide} end
+        end
+    end)
+    local function noCollide()
+        for _, e in ipairs(parts) do
+            if e[1].Parent and e[1].CanCollide then pcall(function() e[1].CanCollide = false end) end
+        end
+    end
+    noCollide()
+
+    local startY = tRoot.Position.Y
+    local speeds = {1.4, 0.5, 2.3, 0.9}
+    local offsets = {0, 0.3, 0.55, 0.8}
+    local velocity, spoof = tRoot.AssemblyLinearVelocity, 0
+    if velocity.Magnitude > 1500 then velocity, spoof = Vector3.zero, 1 end
+    local initialSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+    local okm, moving = pcall(function() return tHum.MoveDirection.Magnitude * tHum.WalkSpeed end)
+    if (okm and moving > 2) or initialSpeed > 3 or spoof > 0 then duration = math.max(duration, 1.2) end
+
+    local positions = {}
+    local started, frames, done, result = os.clock(), 0, false, 'timeout'
+    local lastTarget, teleported, lastSelf, firstPos, filtered, filteredAt = tRoot.Position, false, nil, nil, nil, nil
+    local predicted, predictedAt, teleportAt = nil, nil, nil
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character, target}
+    pcall(function() params.RespectCanCollide = true end)
+
+    local stepped = runSvc.Stepped:Connect(function()
+        if done then return end
+        pcall(function() root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end)
+        noCollide()
+    end)
+    local hb = runSvc.Heartbeat:Connect(function()
+        if done then return end
+        frames = frames + 1
+        if not target.Parent or not tRoot.Parent or tHum.Health <= 0 then done, result = true, 'gone'; return end
+        if not root.Parent or humanoid.Health <= 0 then done, result = true, 'me'; return end
+        local position, actualVel, time = tRoot.Position, tRoot.AssemblyLinearVelocity, os.clock()
+        if actualVel.Magnitude > 1500 then spoof = spoof + 1 end
+        local observed
+        if (position - lastTarget).Magnitude > 60 then
+            if spoof == 0 then done, result = true, 'tp-target'; return end
+            teleportAt = teleportAt or time
+            if time - teleportAt > 0.35 then
+                if position.Y < startY - 25 then done, result = true, 'down'; return end
+                if (position - lastTarget).Magnitude > 300 then done, result = true, 'tp-target'; return end
+                lastTarget, teleportAt, observed = position, nil, position
+            end
+            if not observed then observed = lastTarget end
+        end
+        if not observed then lastTarget, teleportAt, observed = position, nil, position end
+        positions[#positions + 1] = {time, observed}
+        while #positions > 2 and time - positions[1][1] > 0.25 do table.remove(positions, 1) end
+        local measured = actualVel
+        if spoof > 0 then
+            local el = time - positions[1][1]
+            measured = el > 0.06 and (observed - positions[1][2]) / el or Vector3.zero
+        end
+        if lastSelf and (root.Position - lastSelf).Magnitude > 30 then done, result, teleported = true, 'tp-me', true; return end
+        if observed.Y < startY - 25 then done, result = true, 'down'; return end
+        if measured.Y < -250 then done, result = true, 'falling'; return end
+        if os.clock() - started > duration then done = true; return end
+        if firstPos and (root.Position - firstPos).Magnitude > 60 and (observed - firstPos).Magnitude > 55 then done, result = true, 'far'; return end
+
+        local horizontal = Vector3.new(measured.X, 0, measured.Z)
+        local mOk, dir, spd = pcall(function() return tHum.MoveDirection, tHum.WalkSpeed end)
+        local movement = horizontal
+        if mOk and dir and dir.Magnitude > 0.1 then
+            local desired = Vector3.new(dir.X, 0, dir.Z).Unit * math.clamp(tonumber(spd) or 16, 0, 60)
+            movement = horizontal.Magnitude > 40 and horizontal or desired:Lerp(horizontal, 0.25)
+        end
+        local movingNow = movement.Magnitude > 2
+        local timeNow, targetPos, height = os.clock(), observed, nil
+        if movingNow then
+            if filtered and filteredAt then
+                local limit = 30 * math.clamp(timeNow - filteredAt, 1 / 240, 0.05)
+                local delta = Vector3.new(observed.X - filtered.X, 0, observed.Z - filtered.Z)
+                if delta.Magnitude > limit then delta = delta.Unit * limit end
+                filtered = Vector3.new(filtered.X + delta.X, observed.Y, filtered.Z + delta.Z)
+            end
+            if not filtered then filtered = observed end
+            local cycle = frames % 8
+            local mult = offsets[cycle % 4 + 1]
+            local delta = movement * mult
+            if delta.Magnitude > 25 then delta = delta.Unit * 25 end
+            if delta.Magnitude > 0.1 then
+                local ok, hit = pcall(function() return workspace:Raycast(filtered, delta, params) end)
+                if ok and hit then delta = delta.Unit * math.max(0, hit.Distance - 1.5) end
+            end
+            targetPos, height = filtered + delta, cycle < 4 and 1.4 or -0.6
+        end
+        if not movingNow then height = speeds[frames % #speeds + 1] end
+        pcall(function()
+            humanoid.PlatformStand = true
+            local pos = Vector3.new(targetPos.X, math.max(targetPos.Y, startY - 3) + height, targetPos.Z)
+            if predicted and predictedAt and not movingNow then
+                local limit = F.MAXSPD * math.clamp(timeNow - predictedAt, 1 / 240, 0.05)
+                local delta = Vector3.new(pos.X - predicted.X, 0, pos.Z - predicted.Z)
+                if delta.Magnitude > limit then
+                    local red = predicted + delta.Unit * limit
+                    pos = Vector3.new(red.X, pos.Y, red.Z)
                 end
-                enabled, enabled2 = true, false
-                local homeCF
-                pcall(function()
-                    local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
-                    homeCF = myRoot and myRoot.CFrame
-                end)
-                task.spawn(function()
+            end
+            local grounded = workspace:Raycast(pos, Vector3.new(0, -15, 0), params) ~= nil
+            if not grounded then
+                local fb = Vector3.new(lastTarget.X, math.max(lastTarget.Y, startY - 3) + height, lastTarget.Z)
+                if (movingNow or not predicted or Vector3.new(fb.X - predicted.X, 0, fb.Z - predicted.Z).Magnitude <= F.MAXSPD * 0.05)
+                    and workspace:Raycast(fb, Vector3.new(0, -15, 0), params) then pos, grounded = fb, true end
+            end
+            if movingNow then
+                local d = movement.Unit
+                root.CFrame = CFrame.lookAt(pos, pos + Vector3.new(-d.Z, 0, d.X))
+            else
+                root.CFrame = CFrame.new(pos)
+            end
+            root.AssemblyAngularVelocity = Vector3.zero
+            if grounded and movingNow then
+                root.AssemblyLinearVelocity = Vector3.new(movement.X, -F.DOWNV, movement.Z)
+                root.AssemblyAngularVelocity = Vector3.new(F.SPIN, F.SPIN, F.SPIN)
+            elseif grounded then
+                root.AssemblyLinearVelocity = Vector3.new(0, -F.DOWNV, 0)
+            else
+                root.AssemblyLinearVelocity = Vector3.zero
+            end
+            lastSelf, predicted, predictedAt, filteredAt = root.Position, pos, timeNow, timeNow
+            firstPos = firstPos or pos
+        end)
+    end)
+
+    while not done and os.clock() - started < duration + 0.5 do runSvc.Heartbeat:Wait() end
+    done = true
+    pcall(function() hb:Disconnect() end)
+    pcall(function() stepped:Disconnect() end)
+
+    local function ground(p)
+        local ok, hit = pcall(function()
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.FilterDescendantsInstances = {character, target}
+            return workspace:Raycast(p + Vector3.new(0, 2, 0), Vector3.new(0, -90, 0), rp) ~= nil
+        end)
+        return ok and hit
+    end
+    local okp, position = pcall(function() return root.Position end)
+    local restore = not teleported and not (okp and (position - home.Position).Magnitude > 35 and ground(position))
+        and (ground(home.Position) or not (okp and ground(position)))
+    local restoreAt, stable = os.clock(), 0
+    while restore and os.clock() - restoreAt < 1.5 do
+        if not root.Parent then break end
+        pcall(function() root.AssemblyLinearVelocity, root.AssemblyAngularVelocity, root.CFrame = Vector3.zero, Vector3.zero, home end)
+        runSvc.Heartbeat:Wait()
+        local valid, dist = pcall(function() return (root.Position - home.Position).Magnitude end)
+        if valid and dist > 20 then break end
+        stable = (valid and dist < 3) and stable + 1 or 0
+        if stable >= 3 then break end
+    end
+    pcall(function() root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end)
+    pcall(function() humanoid.PlatformStand = platform end)
+    pcall(function() if humanoid.Health > 0 then humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end end)
+    pcall(function() humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, seated) end)
+    pcall(function() if camera and subject then camera.CameraSubject = subject end end)
+    for _, e in ipairs(parts) do
+        if e[1].Parent and e[1].CanCollide ~= e[2] then pcall(function() e[1].CanCollide = e[2] end) end
+    end
+    pcall(function() workspace.FallenPartsDestroyHeight = fpdh end)
+    F.busy = false
+    return result == 'down' or result == 'falling' or result == 'gone', result
+end
+
+-- повторяет флинг, пока цель не упадёт / не умрёт / не истечёт время (как FlingFeature.persist)
+function CF.persist(player, maxTime)
+    local F = CF
+    local ch = player and player.Character
+    local root = ch and ch:FindFirstChild('HumanoidRootPart')
+    if not root then return false, 'no-target' end
+    F.token = F.token + 1
+    local token, startY, started = F.token, root.Position.Y, os.clock()
+    local result, low = 'timeout', nil
+    F.target = player
+    local function valid()
+        local cur = player.Character
+        local h = cur and cur:FindFirstChildOfClass('Humanoid')
+        local r = cur and cur:FindFirstChild('HumanoidRootPart')
+        if not player.Parent or not cur or not h or not r or h.Health <= 0 or cur ~= ch then return nil, 'gone' end
+        if r.Position.Y < startY - 25 then
+            low = low or os.clock()
+            if os.clock() - low >= 0.25 then return nil, 'down' end
+        else
+            low = nil
+        end
+        return cur
+    end
+    while os.clock() - started < (maxTime or F.TIME) do
+        if token ~= F.token then result = 'cancel'; break end
+        local target, reason = valid()
+        if not target then result = reason; break end
+        local own = localPlayer.Character
+        local h = own and own:FindFirstChildOfClass('Humanoid')
+        if not h or h.Health <= 0 then result = 'me'; break end
+        if F.busy then task.wait(0.05) else
+            local ok, err = pcall(CF.down, target, F.DUR)
+            if not ok then CF.dbg = 'down err ' .. tostring(err) end
+            local fin = os.clock()
+            while os.clock() - fin < 0.3 do
+                task.wait(0.05)
+                if not valid() then break end
+            end
+        end
+    end
+    if token == F.token then F.target = nil end
+    return result == 'gone' or result == 'dead' or result == 'down', result
+end
+
+
+                local running = false
+                function CF.running()
+                    return running
+                end
+                function CF.cancel()
+                    CF.token = CF.token + 1
+                end
+                -- role: "Murderer" | "Sheriff"; onDone вызывается после флинга и возврата на место
+                function CF.start(role, onDone)
+                    if running or CF.busy or CF.target then
+                        if CF.target then
+                            CF.token = CF.token + 1
+                        end
+                        return false
+                    end
+                    local list = {}
+                    for _, pl in ipairs(players:GetPlayers()) do
+                        if pl ~= localPlayer and pl.Character then
+                            local h = pl.Character:FindFirstChildOfClass("Humanoid")
+                            if h and h.Health > 0 and CF.roleOf(pl) == role then
+                                list[#list + 1] = pl
+                            end
+                        end
+                    end
+                    if #list == 0 then
+                        return false
+                    end
+                    running = true
+                    local homeCF
                     pcall(function()
-                        local value2, callback3, packedValues = isActive4(), ipairs, packValues(players:GetPlayers())
-                        for key, localPlayer2 in callback3(unpackTuple(packedValues)) do
-                            if enabled2 then
+                        local myRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+                        homeCF = myRoot and myRoot.CFrame
+                    end)
+                    local startChar = localPlayer.Character
+                    getgenv().__pulseManualFling = true
+                    task.spawn(function()
+                        for _, pl in ipairs(list) do
+                            local ok, a, b = pcall(CF.persist, pl, CF.TIME)
+                            if not ok then
+                                CF.dbg = "persist err " .. tostring(a)
+                            end
+                            if b == "cancel" or b == "me" then
                                 break
                             end
-                            if localPlayer2 ~= localPlayer then
-                                key = value2[localPlayer2.Name]
-                                local calculatedValue = key and key.Role
-                                if calculatedValue == "Innocent" then
-                                    local character = localPlayer2.Character
-                                    calculatedValue = if character and character:FindFirstChild("Gun")
-                                        then "Hero"
-                                        else if localPlayer2:FindFirstChild("Backpack")
-                                            then if localPlayer2.Backpack:FindFirstChild("Gun")
-                                                then "Hero"
-                                                else calculatedValue
-                                            else calculatedValue
-                                else
-                                end
-                                local calculatedValue2 = key and (key.Dead == true or key.Killed == true)
-                                if calculatedValue and argument3[calculatedValue] and not calculatedValue2 then
-                                    local character = localPlayer2.Character
-                                    local calculatedValue = character and (character:FindFirstChildOfClass("Humanoid"))
-                                    if character and calculatedValue and calculatedValue.Health > 0 then
-                                        local rawgetResult, rawgetResult2 =
-                                            rawget(getgenv(), "__pulseFlingPersist"),
-                                            rawget(getgenv(), "__pulseFlingPlayer")
-                                        if type(rawgetResult) == "function" then
-                                            rawgetResult(localPlayer2, { time = 10 })
-                                        elseif type(rawgetResult2) == "function" then
-                                            enabled = false
-                                            pcall(rawgetResult2, localPlayer2)
-                                            while true do
-                                                task.wait(0.1)
-                                                local callback4, isActive = rawget, getgenv
-                                                if callback4(isActive(), "__pulseManualFling") ~= true then
-                                                    break
-                                                end
-                                            end
-                                            enabled = true
-                                        else
-                                            pulseFlingChar(character, 1)
-                                            task.wait(0.12)
+                        end
+                        CF.target = nil
+                        -- вернуться туда, где стоял, и стоять там несколько секунд
+                        if homeCF then
+                            pcall(function()
+                                local stableSince, lastTp = nil, 0
+                                local deadline = os.clock() + 20
+                                while os.clock() < deadline do
+                                    task.wait(0.05)
+                                    local char = localPlayer.Character
+                                    if char ~= startChar then
+                                        break
+                                    end
+                                    local root = char and char:FindFirstChild("HumanoidRootPart")
+                                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                                    if not root or not hum or hum.Health <= 0 then
+                                        break
+                                    end
+                                    local away = (root.Position - homeCF.Position).Magnitude
+                                    local speed = root.AssemblyLinearVelocity.Magnitude
+                                    if away > 4 or speed > 40 then
+                                        stableSince = nil
+                                        if os.clock() - lastTp > 0.1 then
+                                            lastTp = os.clock()
+                                            root.AssemblyLinearVelocity = Vector3.zero
+                                            root.AssemblyAngularVelocity = Vector3.zero
+                                            root.CFrame = homeCF
+                                        end
+                                    else
+                                        stableSince = stableSince or os.clock()
+                                        if os.clock() - stableSince >= 3 then
+                                            break
                                         end
                                     end
                                 end
-                            end
+                            end)
+                        end
+                        getgenv().__pulseManualFling = false
+                        running = false
+                        if onDone then
+                            pcall(onDone)
                         end
                     end)
+                    return true
+                end
+            end
+            getgenv().__pulseCapyFling = CF
+            local enabled, enabled2, value = false, false
+            local function callback2(argument3)
+                if enabled then
+                    CF.cancel()
+                    return
+                end
+                local role = argument3 and argument3.Murderer and "Murderer" or "Sheriff"
+                enabled = true
+                local started = CF.start(role, function()
                     enabled = false
-                    -- возврат на место, где стоял до флинга, пока не простоим там несколько секунд
-                    if homeCF then
-                        pcall(function()
-                            local started = os.clock()
-                            local startChar = localPlayer.Character
-                            -- ждём, пока флинг реально закончится
-                            while os.clock() - started < 12
-                                and (rawget(getgenv(), "__pulseManualFling") == true
-                                    or rawget(getgenv(), "__pulseTouchFlinging") == true) do
-                                task.wait(0.1)
-                            end
-                            local stableSince, lastTp = nil, 0
-                            local deadline = os.clock() + 20
-                            while os.clock() < deadline do
-                                task.wait(0.05)
-                                local char = localPlayer.Character
-                                if char ~= startChar or enabled then
-                                    break
-                                end
-                                local root = char and char:FindFirstChild("HumanoidRootPart")
-                                local hum = char and char:FindFirstChildOfClass("Humanoid")
-                                if not root or not hum or hum.Health <= 0 then
-                                    break
-                                end
-                                local away = (root.Position - homeCF.Position).Magnitude
-                                local speed = root.AssemblyLinearVelocity.Magnitude
-                                if away > 4 or speed > 40 then
-                                    stableSince = nil
-                                    if os.clock() - lastTp > 0.1 then
-                                        lastTp = os.clock()
-                                        root.AssemblyLinearVelocity = Vector3.zero
-                                        root.AssemblyAngularVelocity = Vector3.zero
-                                        root.CFrame = homeCF
-                                    end
-                                else
-                                    stableSince = stableSince or os.clock()
-                                    if os.clock() - stableSince >= 3 then
-                                        break
-                                    end
-                                end
-                            end
-                        end)
-                    end
                 end)
+                if not started then
+                    enabled = false
+                end
             end
             local pulseMobileBtns = Instance.new("ScreenGui")
             pulseMobileBtns.Name = "PulseMobileBtns"
@@ -78675,10 +78961,27 @@ local function createNativeLibrary()
                 local tracks = {}
                 getgenv().__pulseEmoteOn = function(key)
                     local t = tracks[key]
-                    return t ~= nil and t.IsPlaying
+                    if t ~= nil then
+                        return t.IsPlaying
+                    end
+                    if key == "sit" then
+                        local c0 = localPlayer.Character
+                        local h0 = c0 and c0:FindFirstChildOfClass("Humanoid")
+                        return h0 ~= nil and h0.Sit
+                    end
+                    return false
                 end
                 getgenv().__pulseToggleEmote = function(key)
                     local old = tracks[key]
+                    if not old and key == "sit" then
+                        local c0 = localPlayer.Character
+                        local h0 = c0 and c0:FindFirstChildOfClass("Humanoid")
+                        if h0 and h0.Sit then
+                            h0.Sit = false
+                            h0.Jump = true
+                            return
+                        end
+                    end
                     if old then
                         pcall(function()
                             old:Stop()
@@ -78704,6 +79007,9 @@ local function createNativeLibrary()
                         track.Looped = true
                         track.Priority = Enum.AnimationPriority.Action
                         tracks[key] = track
+                    elseif key == "sit" then
+                        -- эмоция недоступна: обычное сидение Humanoid
+                        hum.Sit = true
                     end
                 end
             end
