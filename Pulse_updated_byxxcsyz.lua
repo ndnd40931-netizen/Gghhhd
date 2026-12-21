@@ -63806,7 +63806,7 @@ local function createNativeLibrary()
                 end
                 local hyps, body = rootPart.hyps, rootPart.body
                 local unit, tausResult =
-                    math.clamp(os.clock() - rootPart.tNow, 0, 0.5) + (pulseKnifeAim.timeOff or 0) / 1000, value.taus(value.mode(entry), nil, 1)
+                    math.clamp(os.clock() - rootPart.tNow, 0, 0.5) + (pulseKnifeAim.timeOff or 0) / 1000 + (getgenv().__pulseMsEx and getgenv().__pulseMsEx() or 0), value.taus(value.mode(entry), nil, 1)
                 p, rootPart =
                     if argument4 >= 1
                         then tausResult
@@ -65282,6 +65282,31 @@ local function createNativeLibrary()
                 end
                 return nil, nil
             end
+            -- Auto Load Config: выбранный конфиг запоминается и применяется при запуске скрипта
+            local alPath, al = "PulseHubRecovered/autoload.json", { on = true, name = nil }
+            pcall(function()
+                if type(isfile) == "function" and isfile(alPath) then
+                    local d = game:GetService("HttpService"):JSONDecode(readfile(alPath))
+                    if type(d) == "table" then
+                        al.on = d.on ~= false
+                        al.name = type(d.name) == "string" and d.name or nil
+                    end
+                end
+            end)
+            local function saveAL()
+                pcall(function()
+                    if type(writefile) == "function" then
+                        if type(makefolder) == "function" then
+                            pcall(makefolder, "PulseHubRecovered")
+                        end
+                        al.name = default
+                        writefile(alPath, game:GetService("HttpService"):JSONEncode({ on = al.on, name = default }))
+                    end
+                end)
+            end
+            if al.name and callback5(al.name) then
+                default = al.name
+            end
             uiPage:Header("My configs", "Left")
             local dropdownResult
             pcall(function()
@@ -65293,9 +65318,18 @@ local function createNativeLibrary()
                     Placeholder = localization.tr("No configs yet"),
                     Callback = function(argument)
                         default = argument
+                        saveAL()
                     end,
                 })
                 localization.bind(dropdownResult.Title, "Config")
+                uiPage:LastSection():Toggle({
+                    Text = "Auto Load Selected Config",
+                    Default = al.on,
+                    Callback = function(v)
+                        al.on = v == true
+                        saveAL()
+                    end,
+                })
             end)
             local function isActive3()
                 if dropdownResult then
@@ -65303,7 +65337,51 @@ local function createNativeLibrary()
                     value:SetOptions(isActive2())
                     dropdownResult:SetSilent(default)
                 end
+                saveAL()
             end
+            task.spawn(function()
+                if not al.on then
+                    return
+                end
+                local item = al.name and callback5(al.name)
+                if not item or not item.data then
+                    return
+                end
+                -- ждём, пока создадутся все вкладки
+                local last, stable = -1, 0
+                for _ = 1, 160 do
+                    task.wait(0.25)
+                    local n = #mainWindow.TabList
+                    if n == last and n > 3 then
+                        stable = stable + 1
+                    else
+                        stable, last = 0, n
+                    end
+                    if stable >= 8 then
+                        break
+                    end
+                end
+                local original = mainWindow.Current
+                local function walk()
+                    for _, tab in ipairs(mainWindow.TabList) do
+                        pcall(function()
+                            mainWindow:SelectTab(tab)
+                        end)
+                        task.wait(0.2)
+                    end
+                end
+                walk() -- 1) пройти все вкладки: контролы создаются и регистрируют setters
+                pcall(argument2.applyData, item.data) -- 2) применить выбранный конфиг, функции включаются
+                task.wait(0.3)
+                walk() -- 3) ещё раз: догрузить контролы, созданные лениво
+                pcall(argument2.applyData, item.data)
+                if original then
+                    pcall(function()
+                        mainWindow:SelectTab(original)
+                    end)
+                end
+                pcall(callback2, "Config auto-loaded", tostring(item.name), "success")
+            end)
             argument2.localApi = {
                 list = function()
                     return value2
@@ -77940,6 +78018,11 @@ local function createNativeLibrary()
             if settings2.bombjump == nil then
                 settings2.bombjump = false
             end
+            for _, k in ipairs({ "grabgun", "wallphase", "sit" }) do
+                if settings2[k] == nil then
+                    settings2[k] = false
+                end
+            end
             local requireResult
             pcall(function()
                 requireResult = require(replicatedStorage.Modules.CurrentRoundClient)
@@ -77962,70 +78045,363 @@ local function createNativeLibrary()
                 pcall(rawgetResult, argument3, argument4 or 0.8)
             end
             getgenv().__pulseFlingChar = pulseFlingChar
+            -- ===== Fling: логика Capybara (down / persist), возврат на место после флинга =====
+            local CF = { busy = false, token = 0, target = nil, DOWNV = 120000, SPIN = 60000, MAXSPD = 20, TIME = 10, DUR = 0.8, mem = {} }
+            do
+                local runSvc = game:GetService("RunService")
+                local players = game:GetService("Players")
+                local localPlayer = players.LocalPlayer
+                local replicatedStorage = game:GetService("ReplicatedStorage")
+function CF.roles()
+    local t = CF.rolesT or 0
+    if os.clock() - t < 0.4 and CF.rolesData then return CF.rolesData end
+    CF.rolesT = os.clock()
+    -- тот же ремоут, что использует рабочий ESP (GetCurrentPlayerData), запасной - GetPlayerData
+    for _, name in ipairs({'GetCurrentPlayerData', 'GetPlayerData'}) do
+        local f = CF['rf_' .. name]
+        if not f or not f.Parent then
+            f = replicatedStorage:FindFirstChild(name, true)
+            CF['rf_' .. name] = f
+        end
+        if f and f:IsA('RemoteFunction') then
+            local ok, d = pcall(function() return f:InvokeServer() end)
+            if ok and type(d) == 'table' and next(d) ~= nil then
+                CF.rolesData = d
+                return d
+            end
+        end
+    end
+    return CF.rolesData
+end
+
+-- 'Murderer' | 'Sheriff' | nil   (Hero считается шерифом; запасной вариант - предметы в рюкзаке)
+function CF.roleOf(pl)
+    local ch = pl.Character
+    local bp = pl:FindFirstChildOfClass('Backpack')
+    local hasGun = (ch and ch:FindFirstChild('Gun')) or (bp and bp:FindFirstChild('Gun'))
+    local hasKnife = (ch and ch:FindFirstChild('Knife')) or (bp and bp:FindFirstChild('Knife'))
+    local d = CF.roles()
+    local pd = d and d[pl.Name]
+    if pd then
+        if pd.Dead == true or pd.Killed == true then return nil end
+        local r = tostring(pd.Role or pd.role or ''):lower()
+        if r:find('murd') then return 'Murderer' end
+        if r:find('sheriff') or r:find('hero') then return 'Sheriff' end
+        if r:find('innocent') and hasGun then return 'Sheriff' end
+        if r ~= '' and not hasGun and not hasKnife then return nil end
+    end
+    if hasKnife then return 'Murderer' end
+    if hasGun then return 'Sheriff' end
+    return nil
+end
+
+function CF.down(target, duration)
+    local F = CF
+    if F.busy then return false, 'busy' end
+    if not target or not target.Parent then return false, 'no-target' end
+    local tHum = target:FindFirstChildOfClass('Humanoid')
+    local tRoot = target:FindFirstChild('HumanoidRootPart') or target:FindFirstChild('Head')
+    if not tHum or not tRoot or tHum.Health <= 0 then return false, 'dead' end
+    local character = localPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+    local root = character and character:FindFirstChild('HumanoidRootPart')
+    if not humanoid or not root or humanoid.Health <= 0 then return false, 'me' end
+
+    F.busy = true
+    duration = tonumber(duration) or F.DUR
+    local home = root.CFrame
+    local camera = workspace.CurrentCamera
+    local subject = camera and camera.CameraSubject
+    local seated, platform = true, false
+    pcall(function() seated = humanoid:GetStateEnabled(Enum.HumanoidStateType.Seated) end)
+    pcall(function() platform = humanoid.PlatformStand end)
+    local fpdh = workspace.FallenPartsDestroyHeight
+    pcall(function() workspace.FallenPartsDestroyHeight = 0 / 0 end)
+    pcall(function() humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+    pcall(function() if camera then camera.CameraSubject = tHum end end)
+
+    local parts = {}
+    pcall(function()
+        for _, p in ipairs(target:GetDescendants()) do
+            if p:IsA('BasePart') then parts[#parts + 1] = {p, p.CanCollide} end
+        end
+    end)
+    local function noCollide()
+        for _, e in ipairs(parts) do
+            if e[1].Parent and e[1].CanCollide then pcall(function() e[1].CanCollide = false end) end
+        end
+    end
+    noCollide()
+
+    local startY = tRoot.Position.Y
+    local speeds = {1.4, 0.5, 2.3, 0.9}
+    local offsets = {0, 0.3, 0.55, 0.8}
+    local velocity, spoof = tRoot.AssemblyLinearVelocity, 0
+    if velocity.Magnitude > 1500 then velocity, spoof = Vector3.zero, 1 end
+    local initialSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+    local okm, moving = pcall(function() return tHum.MoveDirection.Magnitude * tHum.WalkSpeed end)
+    if (okm and moving > 2) or initialSpeed > 3 or spoof > 0 then duration = math.max(duration, 1.2) end
+
+    local positions = {}
+    local started, frames, done, result = os.clock(), 0, false, 'timeout'
+    local lastTarget, teleported, lastSelf, firstPos, filtered, filteredAt = tRoot.Position, false, nil, nil, nil, nil
+    local predicted, predictedAt, teleportAt = nil, nil, nil
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character, target}
+    pcall(function() params.RespectCanCollide = true end)
+
+    local stepped = runSvc.Stepped:Connect(function()
+        if done then return end
+        pcall(function() root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end)
+        noCollide()
+    end)
+    local hb = runSvc.Heartbeat:Connect(function()
+        if done then return end
+        frames = frames + 1
+        if not target.Parent or not tRoot.Parent or tHum.Health <= 0 then done, result = true, 'gone'; return end
+        if not root.Parent or humanoid.Health <= 0 then done, result = true, 'me'; return end
+        local position, actualVel, time = tRoot.Position, tRoot.AssemblyLinearVelocity, os.clock()
+        if actualVel.Magnitude > 1500 then spoof = spoof + 1 end
+        local observed
+        if (position - lastTarget).Magnitude > 60 then
+            if spoof == 0 then done, result = true, 'tp-target'; return end
+            teleportAt = teleportAt or time
+            if time - teleportAt > 0.35 then
+                if position.Y < startY - 25 then done, result = true, 'down'; return end
+                if (position - lastTarget).Magnitude > 300 then done, result = true, 'tp-target'; return end
+                lastTarget, teleportAt, observed = position, nil, position
+            end
+            if not observed then observed = lastTarget end
+        end
+        if not observed then lastTarget, teleportAt, observed = position, nil, position end
+        positions[#positions + 1] = {time, observed}
+        while #positions > 2 and time - positions[1][1] > 0.25 do table.remove(positions, 1) end
+        local measured = actualVel
+        if spoof > 0 then
+            local el = time - positions[1][1]
+            measured = el > 0.06 and (observed - positions[1][2]) / el or Vector3.zero
+        end
+        if lastSelf and (root.Position - lastSelf).Magnitude > 30 then done, result, teleported = true, 'tp-me', true; return end
+        if observed.Y < startY - 25 then done, result = true, 'down'; return end
+        if measured.Y < -250 then done, result = true, 'falling'; return end
+        if os.clock() - started > duration then done = true; return end
+        if firstPos and (root.Position - firstPos).Magnitude > 60 and (observed - firstPos).Magnitude > 55 then done, result = true, 'far'; return end
+
+        local horizontal = Vector3.new(measured.X, 0, measured.Z)
+        local mOk, dir, spd = pcall(function() return tHum.MoveDirection, tHum.WalkSpeed end)
+        local movement = horizontal
+        if mOk and dir and dir.Magnitude > 0.1 then
+            local desired = Vector3.new(dir.X, 0, dir.Z).Unit * math.clamp(tonumber(spd) or 16, 0, 60)
+            movement = horizontal.Magnitude > 40 and horizontal or desired:Lerp(horizontal, 0.25)
+        end
+        local movingNow = movement.Magnitude > 2
+        local timeNow, targetPos, height = os.clock(), observed, nil
+        if movingNow then
+            if filtered and filteredAt then
+                local limit = 30 * math.clamp(timeNow - filteredAt, 1 / 240, 0.05)
+                local delta = Vector3.new(observed.X - filtered.X, 0, observed.Z - filtered.Z)
+                if delta.Magnitude > limit then delta = delta.Unit * limit end
+                filtered = Vector3.new(filtered.X + delta.X, observed.Y, filtered.Z + delta.Z)
+            end
+            if not filtered then filtered = observed end
+            local cycle = frames % 8
+            local mult = offsets[cycle % 4 + 1]
+            local delta = movement * mult
+            if delta.Magnitude > 25 then delta = delta.Unit * 25 end
+            if delta.Magnitude > 0.1 then
+                local ok, hit = pcall(function() return workspace:Raycast(filtered, delta, params) end)
+                if ok and hit then delta = delta.Unit * math.max(0, hit.Distance - 1.5) end
+            end
+            targetPos, height = filtered + delta, cycle < 4 and 1.4 or -0.6
+        end
+        if not movingNow then height = speeds[frames % #speeds + 1] end
+        pcall(function()
+            humanoid.PlatformStand = true
+            local pos = Vector3.new(targetPos.X, math.max(targetPos.Y, startY - 3) + height, targetPos.Z)
+            if predicted and predictedAt and not movingNow then
+                local limit = F.MAXSPD * math.clamp(timeNow - predictedAt, 1 / 240, 0.05)
+                local delta = Vector3.new(pos.X - predicted.X, 0, pos.Z - predicted.Z)
+                if delta.Magnitude > limit then
+                    local red = predicted + delta.Unit * limit
+                    pos = Vector3.new(red.X, pos.Y, red.Z)
+                end
+            end
+            local grounded = workspace:Raycast(pos, Vector3.new(0, -15, 0), params) ~= nil
+            if not grounded then
+                local fb = Vector3.new(lastTarget.X, math.max(lastTarget.Y, startY - 3) + height, lastTarget.Z)
+                if (movingNow or not predicted or Vector3.new(fb.X - predicted.X, 0, fb.Z - predicted.Z).Magnitude <= F.MAXSPD * 0.05)
+                    and workspace:Raycast(fb, Vector3.new(0, -15, 0), params) then pos, grounded = fb, true end
+            end
+            if movingNow then
+                local d = movement.Unit
+                root.CFrame = CFrame.lookAt(pos, pos + Vector3.new(-d.Z, 0, d.X))
+            else
+                root.CFrame = CFrame.new(pos)
+            end
+            root.AssemblyAngularVelocity = Vector3.zero
+            if grounded and movingNow then
+                root.AssemblyLinearVelocity = Vector3.new(movement.X, -F.DOWNV, movement.Z)
+                root.AssemblyAngularVelocity = Vector3.new(F.SPIN, F.SPIN, F.SPIN)
+            elseif grounded then
+                root.AssemblyLinearVelocity = Vector3.new(0, -F.DOWNV, 0)
+            else
+                root.AssemblyLinearVelocity = Vector3.zero
+            end
+            lastSelf, predicted, predictedAt, filteredAt = root.Position, pos, timeNow, timeNow
+            firstPos = firstPos or pos
+        end)
+    end)
+
+    while not done and os.clock() - started < duration + 0.5 do runSvc.Heartbeat:Wait() end
+    done = true
+    pcall(function() hb:Disconnect() end)
+    pcall(function() stepped:Disconnect() end)
+
+    local function ground(p)
+        local ok, hit = pcall(function()
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.FilterDescendantsInstances = {character, target}
+            return workspace:Raycast(p + Vector3.new(0, 2, 0), Vector3.new(0, -90, 0), rp) ~= nil
+        end)
+        return ok and hit
+    end
+    local okp, position = pcall(function() return root.Position end)
+    local restore = not teleported and not (okp and (position - home.Position).Magnitude > 35 and ground(position))
+        and (ground(home.Position) or not (okp and ground(position)))
+    local restoreAt, stable = os.clock(), 0
+    while restore and os.clock() - restoreAt < 1.5 do
+        if not root.Parent then break end
+        pcall(function() root.AssemblyLinearVelocity, root.AssemblyAngularVelocity, root.CFrame = Vector3.zero, Vector3.zero, home end)
+        runSvc.Heartbeat:Wait()
+        local valid, dist = pcall(function() return (root.Position - home.Position).Magnitude end)
+        if valid and dist > 20 then break end
+        stable = (valid and dist < 3) and stable + 1 or 0
+        if stable >= 3 then break end
+    end
+    pcall(function() root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end)
+    pcall(function() humanoid.PlatformStand = platform end)
+    pcall(function() if humanoid.Health > 0 then humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end end)
+    pcall(function() humanoid:SetStateEnabled(Enum.HumanoidStateType.Seated, seated) end)
+    pcall(function() if camera and subject then camera.CameraSubject = subject end end)
+    for _, e in ipairs(parts) do
+        if e[1].Parent and e[1].CanCollide ~= e[2] then pcall(function() e[1].CanCollide = e[2] end) end
+    end
+    pcall(function() workspace.FallenPartsDestroyHeight = fpdh end)
+    F.busy = false
+    return result == 'down' or result == 'falling' or result == 'gone', result
+end
+
+-- повторяет флинг, пока цель не упадёт / не умрёт / не истечёт время (как FlingFeature.persist)
+function CF.persist(player, maxTime)
+    local F = CF
+    local ch = player and player.Character
+    local root = ch and ch:FindFirstChild('HumanoidRootPart')
+    if not root then return false, 'no-target' end
+    F.token = F.token + 1
+    local token, startY, started = F.token, root.Position.Y, os.clock()
+    local result, low = 'timeout', nil
+    F.target = player
+    local function valid()
+        local cur = player.Character
+        local h = cur and cur:FindFirstChildOfClass('Humanoid')
+        local r = cur and cur:FindFirstChild('HumanoidRootPart')
+        if not player.Parent or not cur or not h or not r or h.Health <= 0 or cur ~= ch then return nil, 'gone' end
+        if r.Position.Y < startY - 25 then
+            low = low or os.clock()
+            if os.clock() - low >= 0.25 then return nil, 'down' end
+        else
+            low = nil
+        end
+        return cur
+    end
+    while os.clock() - started < (maxTime or F.TIME) do
+        if token ~= F.token then result = 'cancel'; break end
+        local target, reason = valid()
+        if not target then result = reason; break end
+        local own = localPlayer.Character
+        local h = own and own:FindFirstChildOfClass('Humanoid')
+        if not h or h.Health <= 0 then result = 'me'; break end
+        if F.busy then task.wait(0.05) else
+            local ok, err = pcall(CF.down, target, F.DUR)
+            if not ok then CF.dbg = 'down err ' .. tostring(err) end
+            local fin = os.clock()
+            while os.clock() - fin < 0.3 do
+                task.wait(0.05)
+                if not valid() then break end
+            end
+        end
+    end
+    if token == F.token then F.target = nil end
+    return result == 'gone' or result == 'dead' or result == 'down', result
+end
+
+
+                local running = false
+                function CF.running()
+                    return running
+                end
+                function CF.cancel()
+                    CF.token = CF.token + 1
+                end
+                -- role: "Murderer" | "Sheriff"; onDone вызывается после флинга и возврата на место
+                function CF.start(role, onDone)
+                    if running or CF.busy or CF.target then
+                        if CF.target then
+                            CF.token = CF.token + 1
+                        end
+                        return false
+                    end
+                    local list = {}
+                    for _, pl in ipairs(players:GetPlayers()) do
+                        if pl ~= localPlayer and pl.Character then
+                            local h = pl.Character:FindFirstChildOfClass("Humanoid")
+                            if h and h.Health > 0 and CF.roleOf(pl) == role then
+                                list[#list + 1] = pl
+                            end
+                        end
+                    end
+                    if #list == 0 then
+                        return false
+                    end
+                    running = true
+                    getgenv().__pulseManualFling = true
+                    task.spawn(function()
+                        for _, pl in ipairs(list) do
+                            local ok, a, b = pcall(CF.persist, pl, CF.TIME)
+                            if not ok then
+                                CF.dbg = "persist err " .. tostring(a)
+                            end
+                            if b == "cancel" or b == "me" then
+                                break
+                            end
+                        end
+                        CF.target = nil
+                        getgenv().__pulseManualFling = false
+                        running = false
+                        if onDone then
+                            pcall(onDone)
+                        end
+                    end)
+                    return true
+                end
+            end
+            getgenv().__pulseCapyFling = CF
             local enabled, enabled2, value = false, false
             local function callback2(argument3)
                 if enabled then
-                    enabled2 = true
-                    local rawgetResult = rawget(getgenv(), "__pulseFlingCancel")
-                    if type(rawgetResult) == "function" then
-                        pcall(rawgetResult)
-                    end
+                    CF.cancel()
                     return
                 end
-                enabled, enabled2 = true, false
-                task.spawn(function()
-                    pcall(function()
-                        local value2, callback3, packedValues = isActive4(), ipairs, packValues(players:GetPlayers())
-                        for key, localPlayer2 in callback3(unpackTuple(packedValues)) do
-                            if enabled2 then
-                                break
-                            end
-                            if localPlayer2 ~= localPlayer then
-                                key = value2[localPlayer2.Name]
-                                local calculatedValue = key and key.Role
-                                if calculatedValue == "Innocent" then
-                                    local character = localPlayer2.Character
-                                    calculatedValue = if character and character:FindFirstChild("Gun")
-                                        then "Hero"
-                                        else if localPlayer2:FindFirstChild("Backpack")
-                                            then if localPlayer2.Backpack:FindFirstChild("Gun")
-                                                then "Hero"
-                                                else calculatedValue
-                                            else calculatedValue
-                                else
-                                end
-                                local calculatedValue2 = key and (key.Dead == true or key.Killed == true)
-                                if calculatedValue and argument3[calculatedValue] and not calculatedValue2 then
-                                    local character = localPlayer2.Character
-                                    local calculatedValue = character and (character:FindFirstChildOfClass("Humanoid"))
-                                    if character and calculatedValue and calculatedValue.Health > 0 then
-                                        local rawgetResult, rawgetResult2 =
-                                            rawget(getgenv(), "__pulseFlingPersist"),
-                                            rawget(getgenv(), "__pulseFlingPlayer")
-                                        if type(rawgetResult) == "function" then
-                                            rawgetResult(localPlayer2, { time = 10 })
-                                        elseif type(rawgetResult2) == "function" then
-                                            enabled = false
-                                            pcall(rawgetResult2, localPlayer2)
-                                            while true do
-                                                task.wait(0.1)
-                                                local callback4, isActive = rawget, getgenv
-                                                if callback4(isActive(), "__pulseManualFling") ~= true then
-                                                    break
-                                                end
-                                            end
-                                            enabled = true
-                                        else
-                                            pulseFlingChar(character, 1)
-                                            task.wait(0.12)
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end)
+                local role = argument3 and argument3.Murderer and "Murderer" or "Sheriff"
+                enabled = true
+                local started = CF.start(role, function()
                     enabled = false
                 end)
+                if not started then
+                    enabled = false
+                end
             end
             local pulseMobileBtns = Instance.new("ScreenGui")
             pulseMobileBtns.Name = "PulseMobileBtns"
@@ -78096,7 +78472,7 @@ local function createNativeLibrary()
                 return value3, value2
             end
             local entries4, entries5 =
-                { fly = true, bhop = true, killall = true, invis = true, noclip = true, speed = true, sglitch = true }, {}
+                { fly = true, bhop = true, killall = true, invis = true, noclip = true, speed = true, sglitch = true, wallphase = true, sit = true }, {}
             local function isActive4()
                 settings.uis = settings.uis or {}
                 if type(settings.uis.lock) ~= "table" then
@@ -78428,6 +78804,204 @@ local function createNativeLibrary()
                 local pulseGetSGlitch, pulseSetSGlitch = getgenv().__pulseGetSGlitch, getgenv().__pulseSetSGlitch
                 if pulseSetSGlitch then
                     pcall(pulseSetSGlitch, not (pulseGetSGlitch and pulseGetSGlitch()))
+                end
+            end)
+            -- ===== Grab Gun (логика Capybara: касания, затем прыжок на пистолет) + эмоции Sit / Wall Phase =====
+            do
+                local runSvc = game:GetService("RunService")
+                local grabBusy = false
+                local function myRoot()
+                    local c = localPlayer.Character
+                    return c and c:FindFirstChild("HumanoidRootPart")
+                end
+                local function hasGun()
+                    local c = localPlayer.Character
+                    local bp = localPlayer:FindFirstChildOfClass("Backpack")
+                    return (c and c:FindFirstChild("Gun")) or (bp and bp:FindFirstChild("Gun"))
+                end
+                local function findGun()
+                    for _, o in ipairs(workspace:GetDescendants()) do
+                        if o.Name == "GunDrop" and o:IsA("BasePart") then
+                            return o, o
+                        end
+                    end
+                    for _, o in ipairs(workspace:GetChildren()) do
+                        if o:IsA("Tool") and (o.Name == "Gun" or o:FindFirstChild("Shoot"))
+                            and not players:GetPlayerFromCharacter(o.Parent) then
+                            local part = o:FindFirstChild("Handle") or o:FindFirstChildWhichIsA("BasePart")
+                            if part then
+                                return o, part
+                            end
+                        end
+                    end
+                    return nil, nil
+                end
+                local function touch(object, part, full)
+                    local own = myRoot()
+                    if not own or not part or not part.Parent or typeof(firetouchinterest) ~= "function" then
+                        return false
+                    end
+                    local function fire(a, b)
+                        firetouchinterest(a, b, 0)
+                        firetouchinterest(a, b, 1)
+                    end
+                    pcall(fire, own, part)
+                    if full then
+                        for _, c in ipairs(localPlayer.Character:GetChildren()) do
+                            if c:IsA("BasePart") and c ~= own then
+                                pcall(fire, c, part)
+                            end
+                        end
+                        if object and object ~= part then
+                            for _, c in ipairs(object:GetDescendants()) do
+                                if c:IsA("BasePart") and c ~= part then
+                                    pcall(fire, own, c)
+                                end
+                            end
+                        end
+                    end
+                    return true
+                end
+                getgenv().__pulseGrabGun = function()
+                    if grabBusy or hasGun() then
+                        return false
+                    end
+                    local c = localPlayer.Character
+                    local hum = c and c:FindFirstChildOfClass("Humanoid")
+                    if not hum or hum.Health <= 0 or c:FindFirstChild("Knife") then
+                        return false
+                    end
+                    local bp = localPlayer:FindFirstChildOfClass("Backpack")
+                    if bp and bp:FindFirstChild("Knife") then
+                        return false
+                    end
+                    local object, part = findGun()
+                    if not part then
+                        return false
+                    end
+                    grabBusy = true
+                    task.spawn(function()
+                        pcall(function()
+                            local started, full = os.clock(), 0
+                            while os.clock() - started < 0.6 and not hasGun() do
+                                local o2, p2 = findGun()
+                                if not p2 then
+                                    break
+                                end
+                                local f = os.clock() - full > 0.12
+                                if f then
+                                    full = os.clock()
+                                end
+                                touch(o2, p2, f)
+                                runSvc.Heartbeat:Wait()
+                            end
+                            if not hasGun() then
+                                local _, p2 = findGun()
+                                local own = myRoot()
+                                if p2 and p2.Parent and own then
+                                    local save = own.CFrame
+                                    local t0 = os.clock()
+                                    while os.clock() - t0 < 1.0 and p2.Parent and not hasGun() do
+                                        own.CFrame = CFrame.new(p2.Position + Vector3.new(0, 2, 0))
+                                        own.AssemblyLinearVelocity = Vector3.zero
+                                        touch(object, p2, true)
+                                        runSvc.Heartbeat:Wait()
+                                    end
+                                    own.CFrame = save
+                                    own.AssemblyLinearVelocity = Vector3.zero
+                                end
+                            end
+                        end)
+                        grabBusy = false
+                    end)
+                    return true
+                end
+                local EMOTES = { sit = 104314026629306, wallphase = 79017619155911 }
+                local tracks = {}
+                getgenv().__pulseEmoteOn = function(key)
+                    local t = tracks[key]
+                    return t ~= nil and t.IsPlaying
+                end
+                getgenv().__pulseToggleEmote = function(key)
+                    local old = tracks[key]
+                    if old then
+                        pcall(function()
+                            old:Stop()
+                        end)
+                        tracks[key] = nil
+                        return
+                    end
+                    local c = localPlayer.Character
+                    local hum = c and c:FindFirstChildOfClass("Humanoid")
+                    if not hum then
+                        return
+                    end
+                    for k, t in pairs(tracks) do
+                        pcall(function()
+                            t:Stop()
+                        end)
+                        tracks[k] = nil
+                    end
+                    local ok, track = pcall(function()
+                        return hum:PlayEmoteAndGetAnimTrackById(EMOTES[key])
+                    end)
+                    if ok and typeof(track) == "Instance" and track:IsA("AnimationTrack") then
+                        track.Looped = true
+                        track.Priority = Enum.AnimationPriority.Action
+                        tracks[key] = track
+                    else
+                        -- эмоция не проигралась напрямую: грузим Animation из ассета эмоции и играем как анимацию
+                        local animation
+                        pcall(function()
+                            local model = game:GetService("InsertService"):LoadAsset(EMOTES[key])
+                            animation = model:FindFirstChildWhichIsA("Animation", true)
+                        end)
+                        if not animation then
+                            pcall(function()
+                                local objs = game:GetObjects("rbxassetid://" .. EMOTES[key])
+                                for _, o in ipairs(objs) do
+                                    animation = o:IsA("Animation") and o or o:FindFirstChildWhichIsA("Animation", true)
+                                    if animation then
+                                        break
+                                    end
+                                end
+                            end)
+                        end
+                        if animation then
+                            local animator = hum:FindFirstChildOfClass("Animator") or hum
+                            local ok2, t2 = pcall(function()
+                                return animator:LoadAnimation(animation)
+                            end)
+                            if ok2 and t2 then
+                                t2.Looped = true
+                                t2.Priority = Enum.AnimationPriority.Action
+                                t2:Play()
+                                tracks[key] = t2
+                            end
+                        end
+                    end
+                end
+            end
+            callback7, uiStroke = uiPadding()
+            local btn13 = textLabel("grabgun", "Grab Gun", callback7, uiStroke, function(pulseGrab)
+                callback3(pulseGrab)
+                local f = getgenv().__pulseGrabGun
+                if f then
+                    pcall(f)
+                end
+            end)
+            uiStroke, callback7 = uiPadding()
+            local btn14 = textLabel("wallphase", "Wall Phase: OFF", uiStroke, callback7, function()
+                local f = getgenv().__pulseToggleEmote
+                if f then
+                    pcall(f, "wallphase")
+                end
+            end)
+            callback7, uiStroke = uiPadding()
+            local btn15 = textLabel("sit", "Sit: OFF", callback7, uiStroke, function()
+                local f = getgenv().__pulseToggleEmote
+                if f then
+                    pcall(f, "sit")
                 end
             end)
             local function callback2(calculatedValue)
@@ -79186,6 +79760,9 @@ local function createNativeLibrary()
                     { key = "noclip", btn = btn10, info = { name = "No Clip", short = "NOCLIP", icon = "ghost", toggle = true } },
                     { key = "speed", btn = btn11, info = { name = "Speed", short = "SPEED", icon = "gauge", toggle = true } },
                     { key = "sglitch", btn = btn12, info = { name = "Speed Glitch", short = "GLITCH", icon = "wind", toggle = true } },
+                    { key = "grabgun", btn = btn13, info = { name = "Grab Gun", short = "GRAB GUN", icon = "hand-grabbing" } },
+                    { key = "wallphase", btn = btn14, info = { name = "Wall Phase", short = "PHASE", icon = "ghost", toggle = true } },
+                    { key = "sit", btn = btn15, info = { name = "Sit", short = "SIT", icon = "armchair", toggle = true } },
                 },
                 {
                     shot = { 0, -1 },
@@ -79200,6 +79777,9 @@ local function createNativeLibrary()
                     noclip = { 1, 1 },
                     speed = { 2, 0 },
                     sglitch = { 2, 1 },
+                    grabgun = { 0, 2 },
+                    wallphase = { 1, 2 },
+                    sit = { 2, 2 },
                 }
             local function isActive5()
                 local value3, value4 = isActive()
@@ -79329,6 +79909,9 @@ local function createNativeLibrary()
                 { key = "noclip", btn = btn10 },
                 { key = "speed", btn = btn11 },
                 { key = "sglitch", btn = btn12 },
+                { key = "grabgun", btn = btn13 },
+                { key = "wallphase", btn = btn14 },
+                { key = "sit", btn = btn15 },
             }
             local function pulseSyncUIS()
                 for unused, item in ipairs(entries4) do
@@ -79435,6 +80018,9 @@ local function createNativeLibrary()
                             [btn10] = { on = pulseGetNoclip and pulseGetNoclip() and true or false },
                             [btn11] = { on = pulseGetSpeed and pulseGetSpeed() and true or false },
                             [btn12] = { on = pulseGetSGlitch and pulseGetSGlitch() and true or false },
+                            [btn13] = {},
+                            [btn14] = { on = getgenv().__pulseEmoteOn and getgenv().__pulseEmoteOn("wallphase") or false },
+                            [btn15] = { on = getgenv().__pulseEmoteOn and getgenv().__pulseEmoteOn("sit") or false },
                         }
                         for key, item in pairs(rawgetResult) do
                             entries6[key] = item
@@ -79534,6 +80120,9 @@ local function createNativeLibrary()
                     { k = "noclip", t = "No Clip Button" },
                     { k = "speed", t = "Speed Button" },
                     { k = "sglitch", t = "Speed Glitch Button" },
+                    { k = "grabgun", t = "Grab Gun Button" },
+                    { k = "wallphase", t = "Wall Phase Button" },
+                    { k = "sit", t = "Sit Button" },
                 },
                 ipairs
             for unused, item in callback7(uiPadding) do
@@ -79546,6 +80135,16 @@ local function createNativeLibrary()
                             pulseSyncUIS()
                         end,
                     }, function()
+                        uiPage:Toggle({
+                            Text = item.t .. " Lock",
+                            Default = (type(settings.uis.lock) == "table" and settings.uis.lock[item.k]) and true or false,
+                            Callback = function(argument)
+                                settings.uis = settings.uis or {}
+                                settings.uis.lock = type(settings.uis.lock) == "table" and settings.uis.lock or {}
+                                settings.uis.lock[item.k] = argument and true or nil
+                                pcall(callback5, item.k)
+                            end,
+                        })
                         uiPage:Slider({
                             Text = item.t .. " Size",
                             Min = 50,
@@ -79570,7 +80169,7 @@ local function createNativeLibrary()
             uiPage:Header("Lock")
             local toggleResult = uiPage:Toggle({
                 Text = "Double Tap Lock",
-                Default = settings.uis.dtap == true,
+                Default = settings.uis.dtap ~= false,
                 Callback = function(argument)
                     settings.uis = settings.uis or {}
                     settings.uis.dtap = argument and true or false
@@ -79579,6 +80178,9 @@ local function createNativeLibrary()
             pcall(function()
                 settings.uis.dtap = toggleResult.Get() and true or false
             end)
+            if settings.uis.dtap == nil then
+                settings.uis.dtap = true
+            end
             uiPage:Button({
                 Text = "Unlock All Buttons",
                 Callback = function()
@@ -96563,16 +97165,26 @@ local function createNativeLibrary()
                     if maxW <= 0 then
                         maxW = 0.3
                     end
-                    local vNow = pulseAimX.kinVel(hist, tNow, 0.14)
+                    -- собственная скорость по смещению (kinVel обнуляет > 300 — для быстрых целей считаем сами)
+                    local function rawVel(t, period)
+                        local p1, p0 = pulseAimX.posAt(hist, t), pulseAimX.posAt(hist, t - period)
+                        if not p1 or not p0 or t - period < hist[1].t then
+                            return nil
+                        end
+                        local v = (p1 - p0) / period
+                        return v.Magnitude < 3000 and v or nil
+                    end
+                    local vNow = rawVel(tNow, 0.12)
                     if not vNow then
                         return
                     end
-                    local vLong = pulseAimX.kinVel(hist, tNow, 0.3) or vNow
-                    local vShort = pulseAimX.kinVel(hist, tNow, 0.07) or vNow
+                    local vLong = rawVel(tNow, 0.3) or vNow
+                    local vShort = rawVel(tNow, 0.07) or vNow
                     local fNow = Vector3.new(vNow.X, 0, vNow.Z)
                     local fLong = Vector3.new(vLong.X, 0, vLong.Z)
                     local fShort = Vector3.new(vShort.X, 0, vShort.Z)
                     local rep = typeof(last.v) == "Vector3" and Vector3.new(last.v.X, 0, last.v.Z) or Vector3.zero
+                    local walk = math.max(last.ws or 16, 16)
                     local steps = math.max(2, math.ceil(horizon * 30))
                     local function build(vel)
                         local traj = {}
@@ -96583,65 +97195,103 @@ local function createNativeLibrary()
                         return traj
                     end
                     local blended = fNow * 0.6 + fLong * 0.4
-                    if blended.Magnitude > 150 then
-                        blended = blended.Unit * 150
+                    if blended.Magnitude > 900 then
+                        blended = blended.Unit * 900
                     end
-                    -- резкая смена направления: верим только самому свежему окну
-                    local turned = false
-                    if fShort.Magnitude > 3 and fLong.Magnitude > 3 then
-                        local ang = math.deg(math.acos(math.clamp(fShort.Unit:Dot(fLong.Unit), -1, 1)))
-                        turned = ang > 35
-                    end
-                    if turned then
-                        blended = fShort
-                        for _, item in ipairs(hyps) do
-                            if item.kind == "md" or item.kind == "mdE" or item.kind == "mdL" or item.kind == "mdv" then
-                                item.w = item.w * 0.4
-                            end
-                        end
-                    end
-                    local airNow = last.air
-                    local vy = airNow and math.clamp(vNow.Y, -60, 60) or 0
-                    -- speed prediction
-                    if blended.Magnitude > 1.5 then
+                    local vy = last.air and math.clamp(vNow.Y, -60, 60) or 0
+                    -- Всё ниже срабатывает ТОЛЬКО когда цель реально быстрее обычной скорости (обычная ходьба/бег идут через штатный движок)
+                    local fast = fLong.Magnitude > math.max(walk * 1.35, 24)
+                    if fast then
+                        -- speed prediction
                         local traj = build(Vector3.new(blended.X, vy, blended.Z))
-                        if not airNow then
+                        if not last.air then
                             pcall(function()
                                 traj = pulseAimX.clampTraj(traj, pulseAimX.moveParams()) or traj
                             end)
                         end
-                        hyps[#hyps + 1] = { kind = "spd", w = maxW * (turned and 1.2 or 0.35), traj = traj }
+                        hyps[#hyps + 1] = { kind = "spd", w = maxW * 0.5, traj = traj }
+                        -- CFrame speed / TPWalk: скорость выше WalkSpeed и Velocity не успевает за смещением
+                        if rep.Magnitude < fLong.Magnitude * 0.6 or fLong.Magnitude > walk * 1.6 then
+                            for _, item in ipairs(hyps) do
+                                if item.kind == "vel" or item.kind == "velf" or item.kind == "cv" then
+                                    item.w = item.w * 0.4
+                                end
+                            end
+                            local dir = fLong.Unit
+                            hyps[#hyps + 1] = {
+                                kind = "cfs",
+                                w = maxW * 1.2,
+                                traj = build(dir * math.min(fLong.Magnitude, 900) + Vector3.new(0, vy, 0)),
+                            }
+                        end
                     end
-                    -- CFrame speed / TPWalk: Velocity ~0 или меньше смещения, либо скорость заметно выше WalkSpeed
-                    local cfLike = fLong.Magnitude > 8 and rep.Magnitude < fLong.Magnitude * 0.5
-                    local tpLike = not cfLike and fLong.Magnitude > 8 and fLong.Magnitude > (last.ws or 16) * 1.25
-                    if cfLike or tpLike then
-                        for _, item in ipairs(hyps) do
-                            if item.kind == "vel" or item.kind == "velf" or item.kind == "cv" then
-                                item.w = item.w * 0.3
+                    -- резкий разворот быстрой цели
+                    if fast and fShort.Magnitude > 10 then
+                        local ang = math.deg(math.acos(math.clamp(fShort.Unit:Dot(fLong.Unit), -1, 1)))
+                        if ang > 50 then
+                            hyps[#hyps + 1] = { kind = "spdT", w = maxW * 0.8, traj = build(Vector3.new(fShort.X, vy, fShort.Z)) }
+                        end
+                    end
+                    -- fling prediction: цель флингится (огромная скорость + дрожание) -> целимся в центр масс
+                    do
+                        local n = #hist
+                        local function meanOver(t0, t1)
+                            local sum, c = Vector3.zero, 0
+                            for i = n, 1, -1 do
+                                local sm = hist[i]
+                                if sm.t < t0 then
+                                    break
+                                end
+                                if sm.t <= t1 then
+                                    sum = sum + sm.p
+                                    c = c + 1
+                                end
+                            end
+                            return c >= 3 and sum / c or nil
+                        end
+                        local m1 = meanOver(tNow - 0.25, tNow)
+                        local m0 = meanOver(tNow - 0.5, tNow - 0.25)
+                        if m1 and m0 then
+                            local spread, c = 0, 0
+                            for i = n, 1, -1 do
+                                local sm = hist[i]
+                                if sm.t < tNow - 0.25 then
+                                    break
+                                end
+                                spread = spread + (sm.p - m1).Magnitude
+                                c = c + 1
+                            end
+                            spread = c > 0 and spread / c or 0
+                            local peak = math.max(vNow.Magnitude, vShort.Magnitude)
+                            if (spread > 6 and peak > 200) or vShort.Magnitude > 1500 then
+                                local center = (m1 - m0) / 0.25
+                                if center.Magnitude > 900 then
+                                    center = center.Unit * 900
+                                end
+                                for _, item in ipairs(hyps) do
+                                    item.w = item.w * 0.5
+                                end
+                                local traj = {}
+                                for i = 0, steps do
+                                    local e = horizon * i / steps
+                                    traj[#traj + 1] = { tau = e, p = m1 + center * (e + 0.125) }
+                                end
+                                hyps[#hyps + 1] = { kind = "flingP", w = maxW * 1.3, traj = traj }
                             end
                         end
-                        local dir = fLong.Magnitude > 0.1 and fLong.Unit or Vector3.zero
-                        hyps[#hyps + 1] = {
-                            kind = "cfs",
-                            w = maxW * 1.4,
-                            traj = build(dir * math.min(fLong.Magnitude, 150) + Vector3.new(0, vy, 0)),
-                        }
                     end
-                    -- fly prediction: в воздухе нет ускорения вниз
-                    if airNow or last.st == Enum.HumanoidStateType.Freefall or last.st == Enum.HumanoidStateType.Flying then
-                        local early = pulseAimX.kinVel(hist, tNow - 0.15, 0.14)
-                        if early and #hist >= 8 then
-                            local g = (pulseAimX.G or workspace.Gravity) * 0.15
-                            if math.abs(vNow.Y - early.Y) < g * 0.3 and math.abs(vNow.Y) < 80
-                                and (fNow.Magnitude > 2 or math.abs(vNow.Y) > 2) then
-                                for _, item in ipairs(hyps) do
-                                    if item.kind == "arc3" or item.kind == "ca" then
-                                        item.w = item.w * 0.4
-                                    end
+                    -- fly prediction: в воздухе вертикальная скорость постоянна на трёх окнах подряд (при прыжке/падении она меняется ~30 за 0.15 с)
+                    if last.air then
+                        local v1 = rawVel(tNow - 0.15, 0.12)
+                        local v2 = rawVel(tNow - 0.3, 0.12)
+                        if v1 and v2 and math.abs(vNow.Y - v1.Y) < 4 and math.abs(v1.Y - v2.Y) < 4
+                            and math.abs(vNow.Y) < 80 and (fNow.Magnitude > 2 or math.abs(vNow.Y) > 2) then
+                            for _, item in ipairs(hyps) do
+                                if item.kind == "arc3" or item.kind == "ca" then
+                                    item.w = item.w * 0.4
                                 end
-                                hyps[#hyps + 1] = { kind = "fly", w = maxW * 1.2, traj = build(Vector3.new(blended.X, vNow.Y, blended.Z)) }
                             end
+                            hyps[#hyps + 1] = { kind = "fly", w = maxW * 1.2, traj = build(Vector3.new(blended.X, vNow.Y, blended.Z)) }
                         end
                     end
                 end
@@ -100489,7 +101139,7 @@ local function createNativeLibrary()
                     else
                     end
                     local tausResult, now = pulseAimX.taus(mode, zero, calculatedValue), os.clock()
-                    zero = math.clamp(now - tNow + (pulseAimX.planDur or 0.01), 0, 0.15)
+                    zero = math.clamp(math.clamp(now - tNow + (pulseAimX.planDur or 0.01), 0, 0.15) + (getgenv().__pulseMsEx and getgenv().__pulseMsEx() or 0), 0, 0.5)
                     for unused, item in ipairs(tausResult) do
                         item.tau = item.tau + zero
                     end
@@ -105704,7 +106354,19 @@ local function createNativeLibrary()
                 now2, success2 = text == "down" or text == "falling" or text == "gone", text
                 return now2, success2
             end
-            getgenv().__pulseFlingDown = pulseFlingDown
+            getgenv().__pulseFlingDown = function(char, dur, opts)
+                local C = rawget(getgenv(), "__pulseCapyFling")
+                if not (C and C.down) then
+                    return pulseFlingDown(char, dur, opts)
+                end
+                getgenv().__pulseManualFling = true
+                local ok, a, b = pcall(C.down, char, dur)
+                getgenv().__pulseManualFling = false
+                if not ok then
+                    return false, tostring(a)
+                end
+                return a, b
+            end
             callback(function()
                 pcall(function()
                     getgenv().__pulseFlingDown = nil
@@ -105712,7 +106374,15 @@ local function createNativeLibrary()
             end)
             local pulseFlingPlayer
             local function handleAction()
-                getgenv().__pulseFlingPlayer = pulseFlingPlayer
+                getgenv().__pulseFlingPlayer = function(player)
+                    local C = rawget(getgenv(), "__pulseCapyFling")
+                    if not (C and C.persist) then
+                        return pulseFlingPlayer(player)
+                    end
+                    getgenv().__pulseManualFling = true
+                    pcall(C.persist, player, 10)
+                    getgenv().__pulseManualFling = false
+                end
             end
             task.defer(function()
                 pcall(handleAction)
@@ -105899,9 +106569,41 @@ local function createNativeLibrary()
                 end
                 return text == "gone" or text == "dead" or text == "down", text
             end
-            getgenv().__pulseFlingPersist = pulseFlingPersist
+            getgenv().__pulseFlingPersist = function(player, opts)
+                local C = rawget(getgenv(), "__pulseCapyFling")
+                if not (C and C.persist) then
+                    return pulseFlingPersist(player, opts)
+                end
+                local stopFn = type(opts) == "table" and opts.stop or nil
+                local limit = type(opts) == "table" and tonumber(opts.time) or nil
+                local alive = true
+                if stopFn then
+                    task.spawn(function()
+                        while alive do
+                            task.wait(0.1)
+                            local okStop, stopNow = pcall(stopFn)
+                            if okStop and stopNow then
+                                C.cancel()
+                                break
+                            end
+                        end
+                    end)
+                end
+                getgenv().__pulseManualFling = true
+                local ok, a, b = pcall(C.persist, player, limit)
+                getgenv().__pulseManualFling = false
+                alive = false
+                if not ok then
+                    return false, tostring(a)
+                end
+                return a, b
+            end
             getgenv().__pulseFlingCancel = function()
                 entries2.tok = entries2.tok + 1
+                local C = rawget(getgenv(), "__pulseCapyFling")
+                if C and C.cancel then
+                    C.cancel()
+                end
             end
             callback(function()
                 entries2.tok = entries2.tok + 1
@@ -161845,6 +162547,59 @@ return function(M, page, cfg, env, connect, input, create, cleanup, notify)
             settings.flickReturn = value
         end,
     })
+    -- Auto MS Prediction: добавка к упреждению от пинга и его скачков (ручной ползунок суммируется)
+    do
+        local statsService = game:GetService("Stats")
+        local ring, autoOn, autoMs = {}, false, 0
+        local function pingNow()
+            local ok, v = pcall(function()
+                return statsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+            end)
+            return ok and type(v) == "number" and v == v and v / 1000 or nil
+        end
+        local last = 0
+        connect(game:GetService("RunService").Heartbeat, function()
+            local t = os.clock()
+            if t - last < 0.1 then
+                return
+            end
+            last = t
+            local p = pingNow()
+            if not p then
+                return
+            end
+            ring[#ring + 1] = p
+            if #ring > 30 then
+                table.remove(ring, 1)
+            end
+            local mean, n = 0, #ring
+            for i = 1, n do
+                mean = mean + ring[i]
+            end
+            mean = mean / n
+            local var = 0
+            for i = 1, n do
+                var = var + (ring[i] - mean) ^ 2
+            end
+            local sd = math.sqrt(var / n)
+            -- выше ~80 мс пинга движок недооценивает сдвиг, плюс скачки пинга
+            local target = math.clamp((mean - 0.08) * 0.5, 0, 0.1) + math.clamp(sd * 1.0, 0, 0.05)
+            autoMs = autoMs + (target - autoMs) * 0.2
+        end)
+        env.__pulseMsEx = function()
+            return (tonumber(settings.predEx) or 0) + (autoOn and autoMs or 0)
+        end
+        cleanup(function()
+            env.__pulseMsEx = nil
+        end)
+        sheriff:Toggle({
+            Text = "Auto MS Prediction",
+            Default = false,
+            Callback = function(on)
+                autoOn = on == true
+            end,
+        })
+    end
     sheriff:Slider({
         Text = "Prediction (ms)",
         Min = 0,
@@ -161941,7 +162696,7 @@ return function(M, page, cfg, env, connect, input, create, cleanup, notify)
             return
         end
         if pickupKey and event.KeyCode == pickupKey then
-            callOriginal("__pulsePickUpGun")
+            callOriginal("__pulseGrabGun")
         end
         if shotKey and event.KeyCode == shotKey then
             callOriginal("__pulseShotMurder")
