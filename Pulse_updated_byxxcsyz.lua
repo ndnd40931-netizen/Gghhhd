@@ -78916,6 +78916,7 @@ end
                     end)
                     return true
                 end
+                getgenv().__pulseEmoteDur = getgenv().__pulseEmoteDur or { wallphase = 1, sit = 0 }
                 local EMOTES = { sit = 104314026629306, wallphase = 79017619155911 }
                 local tracks = {}
                 getgenv().__pulseEmoteOn = function(key)
@@ -78949,6 +78950,17 @@ end
                         track.Looped = true
                         track.Priority = Enum.AnimationPriority.Action
                         tracks[key] = track
+                        local dur = (getgenv().__pulseEmoteDur or {})[key] or 0
+                        if dur > 0 then
+                            task.delay(dur, function()
+                                if tracks[key] == track then
+                                    pcall(function()
+                                        track:Stop()
+                                    end)
+                                    tracks[key] = nil
+                                end
+                            end)
+                        end
                     else
                         -- эмоция не проигралась напрямую: грузим Animation из ассета эмоции и играем как анимацию
                         local animation
@@ -80135,6 +80147,20 @@ end
                             pulseSyncUIS()
                         end,
                     }, function()
+                        if item.k == "wallphase" or item.k == "sit" then
+                            getgenv().__pulseEmoteDur = getgenv().__pulseEmoteDur or { wallphase = 1, sit = 0 }
+                            uiPage:Slider({
+                                Text = item.t .. " Duration (0 = toggle)",
+                                Min = 0,
+                                Max = 5,
+                                Default = getgenv().__pulseEmoteDur[item.k] or 0,
+                                Decimals = 1,
+                                Suffix = " s",
+                                Callback = function(v)
+                                    getgenv().__pulseEmoteDur[item.k] = v
+                                end,
+                            })
+                        end
                         uiPage:Toggle({
                             Text = item.t .. " Lock",
                             Default = (type(settings.uis.lock) == "table" and settings.uis.lock[item.k]) and true or false,
@@ -97200,16 +97226,33 @@ end
                     end
                     local vy = last.air and math.clamp(vNow.Y, -60, 60) or 0
                     -- Всё ниже срабатывает ТОЛЬКО когда цель реально быстрее обычной скорости (обычная ходьба/бег идут через штатный движок)
-                    local fast = fLong.Magnitude > math.max(walk * 1.35, 24)
-                    if fast then
-                        -- speed prediction
-                        local traj = build(Vector3.new(blended.X, vy, blended.Z))
+                    -- устойчивая к всплескам скорость: медиана по трём окнам; выше 300 верим только если окна согласованы
+                    local fa = rawVel(tNow, 0.1) or vNow
+                    local fb = rawVel(tNow, 0.2) or vLong
+                    local function med(x, y, z)
+                        return math.max(math.min(x, y), math.min(math.max(x, y), z))
+                    end
+                    local robust = Vector3.new(med(fa.X, fb.X, vLong.X), 0, med(fa.Z, fb.Z, vLong.Z))
+                    local consistent = (fa - vLong).Magnitude < math.max(vLong.Magnitude * 0.3, 8)
+                        and (fb - vLong).Magnitude < math.max(vLong.Magnitude * 0.3, 8)
+                    if robust.Magnitude > 300 and not consistent then
+                        robust = Vector3.zero
+                    end
+                    if robust.Magnitude > 900 then
+                        robust = robust.Unit * 900
+                    end
+                    local fast = robust.Magnitude > math.max(walk * 1.35, 24)
+                    -- speed prediction: для любого движущегося игрока (обычный шаг тоже), по устойчивой скорости
+                    if robust.Magnitude > 3 then
+                        local traj = build(Vector3.new(robust.X, vy, robust.Z))
                         if not last.air then
                             pcall(function()
                                 traj = pulseAimX.clampTraj(traj, pulseAimX.moveParams()) or traj
                             end)
                         end
-                        hyps[#hyps + 1] = { kind = "spd", w = maxW * 0.5, traj = traj }
+                        hyps[#hyps + 1] = { kind = "spd", w = maxW * (fast and 0.8 or 0.45), traj = traj }
+                    end
+                    if fast then
                         -- CFrame speed / TPWalk: скорость выше WalkSpeed и Velocity не успевает за смещением
                         if rep.Magnitude < fLong.Magnitude * 0.6 or fLong.Magnitude > walk * 1.6 then
                             for _, item in ipairs(hyps) do
